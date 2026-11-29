@@ -45,23 +45,29 @@ public class AutoShopServer {
     private final SalesStore sales;
     private final Settings settings;
     private final NotificationStore notifications;
+    private final ExpenseStore expenses;
 
     private record Session(String username, long expiresAt) {}
     private final Map<String, Session> sessions = new ConcurrentHashMap<>();
     private final Map<String, Integer> failedLogins = new ConcurrentHashMap<>();
     private final Map<String, Long> lockedUntil = new ConcurrentHashMap<>();
 
-    /** A page that needs a signed-in user. */
+    /**
+     * A page that needs a signed-in user.
+     * Each page method (for example handleFinance) matches this interface, so it can be
+     * passed as app::handleFinance. This is implementing an interface, not class inheritance.
+     */
     private interface Page {
         void handle(HttpExchange ex, User user) throws IOException;
     }
 
-    public AutoShopServer(InventoryStore store, UserStore users, SalesStore sales, Settings settings, NotificationStore notifications) {
+    public AutoShopServer(InventoryStore store, UserStore users, SalesStore sales, Settings settings, NotificationStore notifications, ExpenseStore expenses) {
         this.store = store;
         this.users = users;
         this.sales = sales;
         this.settings = settings;
         this.notifications = notifications;
+        this.expenses = expenses;
     }
 
     /** Optional arguments: port (default 8080) and data folder (default "data"). */
@@ -74,7 +80,8 @@ public class AutoShopServer {
         SalesStore sales = new SalesStore(dataDir.resolve("sales.tsv"));
         Settings settings = new Settings(dataDir.resolve("settings.properties"));
         AutoShopServer app = new AutoShopServer(store, users, sales, settings,
-            new NotificationStore(dataDir.resolve("notifications.tsv")));
+            new NotificationStore(dataDir.resolve("notifications.tsv")),
+            new ExpenseStore(dataDir.resolve("expenses.tsv")));
 
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
         // Open to everyone
@@ -99,6 +106,11 @@ public class AutoShopServer {
         server.createContext("/sales/return-undo", app.guard(Permission.SELL, app::handleSaleReturnUndo));
         server.createContext("/sales/receive", app.guard(Permission.ADJUST_STOCK, app::handleSaleReceive));
         server.createContext("/sales/tax", app.guard(null, app::handleTax));
+        // Finance engine pages. guard() checks the user is signed in and has the permission,
+        // otherwise it answers 403 "access denied" (for example for a shopkeeper).
+        server.createContext("/finance", app.guard(Permission.VIEW_FINANCIALS, app::handleFinance));
+        server.createContext("/finance/expense/add", app.guard(Permission.RECORD_EXPENSES, app::handleExpenseAdd));
+        server.createContext("/finance/expense/delete", app.guard(Permission.RECORD_EXPENSES, app::handleExpenseDelete));
         server.createContext("/notifications", app.guard(null, app::handleNotifications));
         server.createContext("/staff", app.guard(Permission.MANAGE_STAFF, app::handleStaff));
         server.createContext("/staff/add", app.guard(Permission.MANAGE_STAFF, app::handleStaffAdd));
@@ -338,6 +350,8 @@ public class AutoShopServer {
             tiles.append(tile("Units in stock", String.valueOf(store.totalUnits()), false));
             if (user.can(Permission.VIEW_FINANCIALS)) {
                 tiles.append(tile("Stock value", money(store.totalValue()), false));
+                double profit = monthReport().netProfit();
+                tiles.append(tile("Net profit this month", money(profit), profit < 0));
             }
             tiles.append(tile("Low stock alerts", String.valueOf(store.lowStockCount()), store.lowStockCount() > 0));
         }
@@ -386,7 +400,7 @@ public class AutoShopServer {
         boolean canAdd = user.can(Permission.ADD_PRODUCT);
         boolean showValue = user.can(Permission.VIEW_FINANCIALS);
         boolean showActions = canAdjust || canEdit || canDelete;
-        int columns = 5 + (showValue ? 1 : 0) + (showActions ? 1 : 0);
+        int columns = 5 + (showValue ? 2 : 0) + (showActions ? 1 : 0);
 
         String searchForm = """
             <form method="get" action="/inventory" class="search">
@@ -416,6 +430,7 @@ public class AutoShopServer {
                 .append(p.isLowStock() ? " <span class=\"badge\">LOW</span>" : "").append("</td>")
                 .append("<td class=\"num\">").append(money(p.getUnitPrice())).append("</td>");
             if (showValue) {
+                rows.append("<td class=\"num col-value\">").append(p.getCostPrice() > 0 ? money(p.getCostPrice()) : "<span class=\"muted\">not set</span>").append("</td>");
                 rows.append("<td class=\"num col-value\">").append(money(p.getStockValue())).append("</td>");
             }
             if (showActions) {
@@ -474,6 +489,7 @@ public class AutoShopServer {
                 <datalist id="cats">%s</datalist>
                 <label>Quantity<input type="number" name="quantity" min="0" value="0" required></label>
                 <label>Unit price (TSh)<input type="number" name="price" min="0" step="0.01" value="0.00" required></label>
+                <label>Cost price (TSh, what the shop pays)<input type="number" name="cost" min="0" step="0.01" value="0.00" required></label>
                 <label>Low stock alert at<input type="number" name="low" min="0" value="5" required></label>
                 <div class="form-actions"><button class="btn primary">Add product</button></div>
               </form>
@@ -498,7 +514,7 @@ public class AutoShopServer {
                 Icons.BOX,
                 flash(q) + searchForm,
                 cats,
-                showValue ? "<th class=\"num col-value\">Stock value</th>" : "",
+                showValue ? "<th class=\"num col-value\">Cost price</th><th class=\"num col-value\">Stock value</th>" : "",
                 showActions ? "<th>Actions</th>" : "",
                 rows,
                 addForm
@@ -533,6 +549,7 @@ public class AutoShopServer {
                 name, cat,
                 Integer.parseInt(f.getOrDefault("quantity", "0")),
                 Double.parseDouble(f.getOrDefault("price", "0")),
+                Double.parseDouble(f.getOrDefault("cost", "0")),
                 Integer.parseInt(f.getOrDefault("low", "5"))
             );
             redirect(ex, "/inventory?msg=" + enc("Added " + p.getName()));
@@ -565,6 +582,7 @@ public class AutoShopServer {
                     f.getOrDefault("category", "").trim(),
                     Integer.parseInt(f.getOrDefault("quantity", "0")),
                     Double.parseDouble(f.getOrDefault("price", "0")),
+                    Double.parseDouble(f.getOrDefault("cost", "0")),
                     Integer.parseInt(f.getOrDefault("low", "5"))
                 );
                 redirect(ex, "/inventory?" + (ok ? "msg=" + enc("Product saved") : "err=" + enc("Product not found")));
@@ -592,12 +610,13 @@ public class AutoShopServer {
                 <datalist id="cats">%s</datalist>
                 <label>Quantity<input type="number" name="quantity" min="0" value="%d" required></label>
                 <label>Unit price (TSh)<input type="number" name="price" min="0" step="0.01" value="%.2f" required></label>
+                <label>Cost price (TSh, what the shop pays)<input type="number" name="cost" min="0" step="0.01" value="%.2f" required></label>
                 <label>Low stock alert at<input type="number" name="low" min="0" value="%d" required></label>
                 <div class="form-actions"><button class="btn primary">Save changes</button></div>
               </form>
             </div>
             """.formatted(Icons.BOX, p.getId(), h(p.getName()), h(p.getCategory()), datalistOptions(),
-                          p.getQuantity(), p.getUnitPrice(), p.getLowStockLevel());
+                          p.getQuantity(), p.getUnitPrice(), p.getCostPrice(), p.getLowStockLevel());
         sendHtml(ex, 200, page(user, "Edit product", "/inventory", body));
     }
 
@@ -1043,6 +1062,300 @@ public class AutoShopServer {
         sendHtml(ex, 200, page(user, "Receipt", "/sales", body));
     }
 
+    // -------------------------------------------------------------- finance
+
+    // ===================================================================================
+    // FINANCE PAGES
+    // The page code only shows figures. All calculating is done by FinanceReport, and
+    // expenses are kept by ExpenseStore (separation of concerns). AutoShopServer HAS an
+    // ExpenseStore, a SalesStore and an InventoryStore (composition).
+    //
+    // What happens when someone opens Finance (client-server):
+    //   1. the browser (client) asks for /finance?period=month
+    //   2. guard() checks the VIEW_FINANCIALS permission
+    //   3. periodDates() turns "month" into a start and an end date
+    //   4. new FinanceReport(...) works out every figure
+    //   5. handleFinance turns the figures into HTML and the server sends the page back
+    // ===================================================================================
+
+    /** The period buttons at the top of the Finance page: {value in the link, label}. */
+    private static final String[][] PERIODS = {
+        {"today", "Today"}, {"week", "This week"}, {"month", "This month"}, {"year", "This year"}
+    };
+
+    /** The dates a period covers: {from, to}. Throws IllegalArgumentException for bad custom dates. */
+    private static LocalDate[] periodDates(Map<String, String> q) {
+        LocalDate today = LocalDate.now();
+        switch (q.getOrDefault("period", "month")) {
+            case "today": return new LocalDate[]{today, today};
+            case "week":  return new LocalDate[]{today.with(java.time.DayOfWeek.MONDAY), today};
+            case "year":  return new LocalDate[]{today.withDayOfYear(1), today};
+            case "custom":
+                try {
+                    LocalDate from = LocalDate.parse(q.getOrDefault("from", ""));
+                    LocalDate to = LocalDate.parse(q.getOrDefault("to", ""));
+                    if (to.isBefore(from)) throw new IllegalArgumentException("The end date is before the start date");
+                    return new LocalDate[]{from, to};
+                } catch (java.time.format.DateTimeParseException e) {
+                    throw new IllegalArgumentException("Choose both a start date and an end date");
+                }
+            default: return new LocalDate[]{today.withDayOfMonth(1), today};
+        }
+    }
+
+    /**
+     * The finance report for this month, for the "Net profit this month" tile on the dashboard.
+     * store::costOf is a method reference: it passes InventoryStore's costOf method to
+     * FinanceReport as an IntFunction, so the report can look up cost prices.
+     */
+    private FinanceReport monthReport() {
+        LocalDate today = LocalDate.now();
+        return new FinanceReport(today.withDayOfMonth(1), today, sales.all(), expenses.all(), store::costOf);
+    }
+
+    /**
+     * The Finance page. Builds a FinanceReport for the chosen period, then shows it as:
+     * headline tiles, the profit and loss statement, payment methods, expense categories,
+     * the day-by-day (or month-by-month) table, best sellers, stock value, and the
+     * expenses list with its form (the form only for users with RECORD_EXPENSES).
+     */
+    private void handleFinance(HttpExchange ex, User user) throws IOException {
+        if (!ex.getRequestURI().getPath().equals("/finance")) {
+            sendText(ex, 404, "Not found");
+            return;
+        }
+        Map<String, String> q = parseQuery(ex.getRequestURI().getRawQuery());
+        String err = "";
+        LocalDate[] range;
+        try {
+            range = periodDates(q);
+        } catch (IllegalArgumentException e) {
+            // Bad custom dates: show the error and fall back to this month.
+            err = e.getMessage();
+            q.put("period", "month");
+            range = periodDates(q);
+        }
+        String period = q.getOrDefault("period", "month");
+        LocalDate from = range[0], to = range[1];
+        // The finance engine does all the calculations here; the rest of this method only displays them.
+        FinanceReport r = new FinanceReport(from, to, sales.all(), expenses.all(), store::costOf);
+        boolean canRecord = user.can(Permission.RECORD_EXPENSES);
+
+        StringBuilder body = new StringBuilder();
+        body.append("<div class=\"page-head\"><h1>").append(Icons.WALLET).append(" Finance</h1>")
+            .append("<p class=\"muted\">Income, cost of goods, expenses and profit for the period you choose. All amounts in Tanzanian shillings.</p></div>")
+            .append(flash(q));
+        if (!err.isEmpty()) body.append("<div class=\"flash error\">").append(h(err)).append("</div>");
+
+        // Period chooser
+        body.append("<div class=\"chips no-print\">");
+        for (String[] p : PERIODS) {
+            body.append("<a class=\"chip").append(p[0].equals(period) ? " active" : "").append("\" href=\"/finance?period=")
+                .append(p[0]).append("\">").append(p[1]).append("</a>");
+        }
+        body.append("</div>");
+        body.append("""
+            <form method="get" action="/finance" class="search no-print">
+              <input type="hidden" name="period" value="custom">
+              <label class="muted">From</label><input type="date" name="from" value="%s" max="%s" required>
+              <label class="muted">To</label><input type="date" name="to" value="%s" max="%s" required>
+              <button class="btn primary">Show</button>
+              <button type="button" class="btn" onclick="window.print()">Print</button>
+            </form>
+            """.formatted(from, LocalDate.now(), to, LocalDate.now()));
+        body.append("<p class=\"muted\">Period: <strong>").append(from.equals(to) ? from.toString() : from + " to " + to)
+            .append("</strong></p>");
+
+        // Warning: goods sold without a cost price make the profit look higher than it is.
+        if (!r.missingCost.isEmpty()) {
+            body.append("<div class=\"flash error\">These goods were sold but have no cost price, so the profit shown is too high: ")
+                .append(h(String.join(", ", r.missingCost))).append(". Set their cost price on the Inventory page.</div>");
+        }
+
+        // Headline figures
+        body.append("<div class=\"stats\">")
+            .append(tile("Money taken from customers", money(r.moneyTaken), false))
+            .append(tile("Net sales (without tax)", money(r.netSales), false))
+            .append(tile("Cost of goods sold", money(r.costOfGoodsSold), false))
+            .append(tile("Gross profit (" + pct(r.grossMargin()) + "%)", money(r.grossProfit()), r.grossProfit() < 0))
+            .append(tile("Expenses", money(r.expenses), false))
+            .append(tile("Net profit", money(r.netProfit()), r.netProfit() < 0))
+            .append("</div>");
+
+        // Profit and loss statement:
+        //   sales at normal prices - discounts = net sales
+        //   net sales - cost of goods sold      = gross profit
+        //   gross profit - expenses             = net profit
+        // Tax and refunds are shown below it, apart, because they are not the shop's income.
+        body.append("""
+            <div class="card">
+              <h2>Profit and loss</h2>
+              <table class="statement">
+                <tr><td>Sales at normal prices (%s)</td><td class="num">%s</td></tr>
+                <tr><td>Less discounts given</td><td class="num">&minus;%s</td></tr>
+                <tr class="sum"><td>Net sales</td><td class="num">%s</td></tr>
+                <tr><td>Less cost of goods sold</td><td class="num">&minus;%s</td></tr>
+                <tr class="sum"><td>Gross profit</td><td class="num">%s</td></tr>
+                <tr><td>Less expenses</td><td class="num">&minus;%s</td></tr>
+                <tr class="sum total"><td>Net profit</td><td class="num">%s</td></tr>
+              </table>
+              <table class="statement">
+                <tr><td>Tax collected (to be paid to the tax authority, not income)</td><td class="num">%s</td></tr>
+                <tr><td>Money taken from customers (net sales + tax)</td><td class="num">%s</td></tr>
+                <tr><td>Refunds on returned sales (%s, not counted above)</td><td class="num">%s</td></tr>
+              </table>
+            </div>
+            """.formatted(r.salesCount + (r.salesCount == 1 ? " sale" : " sales"), money(r.grossSales), money(r.discounts), money(r.netSales),
+                money(r.costOfGoodsSold), money(r.grossProfit()), money(r.expenses), money(r.netProfit()),
+                money(r.taxCollected), money(r.moneyTaken), r.refundCount + (r.refundCount == 1 ? " sale" : " sales"), money(r.refunds)));
+
+        // Payment methods and expense categories side by side
+        body.append("<div class=\"two\"><div><h2 class=\"sub\">Money taken by payment method</h2><table>");
+        if (r.byPayment.isEmpty()) body.append("<tr><td class=\"muted center\">No sales in this period.</td></tr>");
+        r.byPayment.forEach((k, v) -> body.append("<tr><td>").append(h(k)).append("</td><td class=\"num\">").append(money(v)).append("</td></tr>"));
+        body.append("</table></div><div><h2 class=\"sub\">Expenses by category</h2><table>");
+        if (r.expensesByCategory.isEmpty()) body.append("<tr><td class=\"muted center\">No expenses in this period.</td></tr>");
+        r.expensesByCategory.forEach((k, v) -> body.append("<tr><td>").append(h(k)).append("</td><td class=\"num\">").append(money(v)).append("</td></tr>"));
+        body.append("</table></div></div>");
+
+        // Day by day, or month by month
+        body.append("<h2 class=\"sub\">").append(r.monthly ? "Month by month" : "Day by day").append("</h2>")
+            .append("<div class=\"scroll\"><table><thead><tr><th>").append(r.monthly ? "Month" : "Day")
+            .append("</th><th class=\"num\">Sales</th><th class=\"num\">Net sales</th><th class=\"num\">Cost of goods</th>")
+            .append("<th class=\"num\">Gross profit</th><th class=\"num\">Expenses</th><th class=\"num\">Net profit</th></tr></thead><tbody>");
+        if (r.buckets.isEmpty()) body.append("<tr><td colspan=\"7\" class=\"muted center\">No sales or expenses in this period.</td></tr>");
+        for (FinanceReport.Bucket b : r.buckets.values()) {
+            body.append("<tr><td>").append(r.monthly ? b.start.getMonth().getDisplayName(java.time.format.TextStyle.FULL, java.util.Locale.ENGLISH) + " " + b.start.getYear() : b.start.toString())
+                .append("</td><td class=\"num\">").append(b.salesCount)
+                .append("</td><td class=\"num\">").append(money(FinanceReport.round(b.netSales)))
+                .append("</td><td class=\"num\">").append(money(FinanceReport.round(b.cost)))
+                .append("</td><td class=\"num\">").append(money(b.grossProfit()))
+                .append("</td><td class=\"num\">").append(money(FinanceReport.round(b.expenses)))
+                .append("</td><td class=\"num").append(b.netProfit() < 0 ? " neg" : "").append("\">").append(money(b.netProfit()))
+                .append("</td></tr>");
+        }
+        body.append("</tbody></table></div>");
+
+        // Best-selling goods
+        body.append("<h2 class=\"sub\">Best-selling goods</h2><div class=\"scroll\"><table><thead><tr><th>Product</th>")
+            .append("<th class=\"num\">Sold</th><th class=\"num\">Net sales</th><th class=\"num\">Cost</th><th class=\"num\">Profit</th></tr></thead><tbody>");
+        List<FinanceReport.ProductLine> top = r.topProducts(10);
+        if (top.isEmpty()) body.append("<tr><td colspan=\"5\" class=\"muted center\">No sales in this period.</td></tr>");
+        for (FinanceReport.ProductLine p : top) {
+            body.append("<tr><td>").append(h(p.name)).append("</td><td class=\"num\">").append(p.quantity)
+                .append("</td><td class=\"num\">").append(money(FinanceReport.round(p.netSales)))
+                .append("</td><td class=\"num\">").append(money(FinanceReport.round(p.cost)))
+                .append("</td><td class=\"num\">").append(money(p.profit())).append("</td></tr>");
+        }
+        body.append("</tbody></table></div>");
+
+        // Stock held now (not part of the period): what the stock cost, what it would sell for,
+        // and the difference, which is the profit the shop expects when it is all sold.
+        body.append("<h2 class=\"sub\">Stock held now</h2><div class=\"stats\">")
+            .append(tile("Stock at cost price", money(store.totalCost()), false))
+            .append(tile("Stock at selling price", money(store.totalValue()), false))
+            .append(tile("Expected profit on stock", money(store.totalValue() - store.totalCost()), false))
+            .append("</div>");
+
+        // Expenses list and form. "keep" holds the period as hidden fields, so after
+        // recording or removing an expense the user comes back to the same period.
+        String keep = "<input type=\"hidden\" name=\"period\" value=\"" + h(period) + "\">"
+            + "<input type=\"hidden\" name=\"from\" value=\"" + from + "\"><input type=\"hidden\" name=\"to\" value=\"" + to + "\">";
+        body.append("<h2 class=\"sub\">Expenses in this period</h2><div class=\"scroll\"><table><thead><tr><th>Date</th><th>Category</th>")
+            .append("<th>What for</th><th>Paid by</th><th class=\"num\">Amount</th><th>Recorded by</th>")
+            .append(canRecord ? "<th class=\"no-print\"></th>" : "").append("</tr></thead><tbody>");
+        List<Expense> list = expenses.between(from, to);
+        if (list.isEmpty()) {
+            body.append("<tr><td colspan=\"").append(canRecord ? 7 : 6).append("\" class=\"muted center\">No expenses recorded in this period.</td></tr>");
+        }
+        for (Expense e : list) {
+            body.append("<tr><td>").append(e.date()).append("</td><td>").append(h(e.category())).append("</td><td>")
+                .append(h(e.description())).append("</td><td>").append(h(e.payment())).append("</td><td class=\"num\">")
+                .append(money(e.amount())).append("</td><td>").append(h(e.recordedBy())).append("</td>");
+            if (canRecord) {
+                body.append("<td class=\"no-print\"><form method=\"post\" action=\"/finance/expense/delete\" class=\"inline\" onsubmit=\"return confirm('Remove this expense?')\">")
+                    .append(keep).append("<input type=\"hidden\" name=\"id\" value=\"").append(e.id())
+                    .append("\"><button class=\"btn bad\">Remove</button></form></td>");
+            }
+            body.append("</tr>");
+        }
+        body.append("</tbody></table></div>");
+
+        if (canRecord) {
+            StringBuilder cats = new StringBuilder();
+            for (String c : Expense.CATEGORIES) cats.append("<option>").append(h(c)).append("</option>");
+            StringBuilder pay = new StringBuilder();
+            for (String m : PAYMENT_METHODS) pay.append("<option>").append(m).append("</option>");
+            body.append("""
+                <div class="card no-print">
+                  <h2>Record an expense</h2>
+                  <p class="muted">Running costs such as rent, salaries and electricity. Do not record buying goods to sell here: their cost is counted when they are sold.</p>
+                  <form method="post" action="/finance/expense/add" class="grid">
+                    %s
+                    <label>Date<input type="date" name="date" value="%s" max="%s" required></label>
+                    <label>Category<select name="category">%s</select></label>
+                    <label>What for<input name="description" maxlength="100" required placeholder="e.g. Shop rent for November"></label>
+                    <label>Amount (TSh)<input type="number" name="amount" min="1" step="0.01" required></label>
+                    <label>Paid by<select name="payment">%s</select></label>
+                    <div class="form-actions"><button class="btn primary">Record expense</button></div>
+                  </form>
+                </div>
+                """.formatted(keep, LocalDate.now(), LocalDate.now(), cats, pay));
+        }
+
+        sendHtml(ex, 200, page(user, "Finance", "/finance", body.toString()));
+    }
+
+    /** Back to the Finance page, on the same period the form was sent from. */
+    private static String financeBack(Map<String, String> f, String key, String text) {
+        return "/finance?period=" + enc(f.getOrDefault("period", "month")) + "&from=" + enc(f.getOrDefault("from", ""))
+            + "&to=" + enc(f.getOrDefault("to", "")) + "&" + key + "=" + enc(text);
+    }
+
+    /**
+     * Receives the "Record an expense" form. This method only reads the form; the checks
+     * are done by ExpenseStore.add, which throws IllegalArgumentException with a message
+     * when something is wrong. The message is then shown in red on the Finance page.
+     */
+    private void handleExpenseAdd(HttpExchange ex, User user) throws IOException {
+        if (!isPost(ex)) { redirect(ex, "/finance"); return; }
+        Map<String, String> f = parseQuery(readBody(ex));
+        try {
+            LocalDate date;
+            try {
+                date = LocalDate.parse(f.getOrDefault("date", ""));
+            } catch (java.time.format.DateTimeParseException e) {
+                throw new IllegalArgumentException("Choose the date of the expense");
+            }
+            double amount;
+            try {
+                amount = Double.parseDouble(f.getOrDefault("amount", "").trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("The amount must be a number");
+            }
+            String payment = f.getOrDefault("payment", PAYMENT_METHODS[0]);
+            if (!List.of(PAYMENT_METHODS).contains(payment)) payment = PAYMENT_METHODS[0];
+            Expense e = expenses.add(date, f.getOrDefault("category", ""), f.getOrDefault("description", ""),
+                amount, payment, user.getUsername());
+            redirect(ex, financeBack(f, "msg", "Expense of " + money(e.amount()) + " recorded for " + e.date() + "."));
+        } catch (IllegalArgumentException e) {
+            redirect(ex, financeBack(f, "err", e.getMessage()));
+        }
+    }
+
+    /** Receives the "Remove" button on an expense and asks ExpenseStore to delete it. */
+    private void handleExpenseDelete(HttpExchange ex, User user) throws IOException {
+        if (!isPost(ex)) { redirect(ex, "/finance"); return; }
+        Map<String, String> f = parseQuery(readBody(ex));
+        boolean ok;
+        try {
+            ok = expenses.delete(Integer.parseInt(f.getOrDefault("id", "").trim()));
+        } catch (NumberFormatException e) {
+            ok = false;
+        }
+        redirect(ex, ok ? financeBack(f, "msg", "Expense removed.") : financeBack(f, "err", "Expense not found"));
+    }
+
     // ------------------------------------------------------- staff accounts
 
     private void handleStaff(HttpExchange ex, User user) throws IOException {
@@ -1239,7 +1552,7 @@ public class AutoShopServer {
             {Icons.BELL,      "Notifications", "/notifications", null},
             {Icons.TRUCK,     "Purchasing",  "#",          Permission.ADD_PRODUCT},
             {Icons.PEOPLE,    "Employees",   "/staff",     Permission.MANAGE_STAFF},
-            {Icons.WALLET,    "Finance",     "#",          Permission.VIEW_FINANCIALS},
+            {Icons.WALLET,    "Finance",     "/finance",   Permission.VIEW_FINANCIALS},
             {Icons.CHART,     "Reports",     "#",          Permission.VIEW_FINANCIALS},
             {Icons.WAREHOUSE, "Warehouse",   "#",          Permission.ADJUST_STOCK},
             {Icons.SHIELD,    "Security",    "#",          Permission.MANAGE_STAFF},
@@ -1351,6 +1664,14 @@ public class AutoShopServer {
         .status.returned { color:var(--bad); border-color:var(--bad); }
         .tax-note { margin-left:12px; font-size:13px; }
         tr.unread td { background:rgba(245,165,36,.08); }
+        h2.sub { font-size:17px; margin:8px 0 10px; }
+        .two { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px; }
+        table.statement { margin:14px 0 0; }
+        table.statement tr.sum td { font-weight:700; }
+        table.statement tr.total td { font-size:17px; }
+        td.neg { color:var(--bad); }
+        .search label { white-space:nowrap; }
+        .search input[type=date] { flex:0 1 170px; }
         .small { font-size:12px; margin-top:4px; }
         .receipt { max-width:560px; }
         .receipt table { margin:14px 0; }
@@ -1394,7 +1715,7 @@ public class AutoShopServer {
 
     private static String money(double v) {
         // Tanzanian shillings. Cents are shown only when there are any (tax can produce them).
-        return "TSh " + String.format(v == Math.rint(v) ? "%,.0f" : "%,.2f", v);
+        return (v < 0 ? "−TSh " : "TSh ") + String.format(v == Math.rint(v) ? "%,.0f" : "%,.2f", Math.abs(v));
     }
 
     /** Escape text for safe HTML output. */

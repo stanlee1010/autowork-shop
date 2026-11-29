@@ -36,8 +36,8 @@ You are made to choose your own password straight away. After that, open
 | Role | Can do |
 |------|--------|
 | Owner / Director | Everything, including staff accounts |
-| Manager | Everything in inventory, and sees stock value. No staff accounts |
-| Accountant | View inventory and stock value, edit goods and prices |
+| Manager | Everything in inventory and sales, the Finance page and expenses. No staff accounts |
+| Accountant | The Finance page and expenses, view inventory, edit goods and prices |
 | Shopkeeper | Records sales, prints receipts, can view and search inventory |
 | Storekeeper | Issues goods for recorded sales, stock in / out, view inventory |
 | Staff | View and search inventory, stock in / out |
@@ -53,6 +53,7 @@ full table of roles and permissions.
 | `/` | Dashboard with stock totals |
 | `/inventory` | Goods list with search, category filter, stock in / out, add, edit, delete |
 | `/sales` | Sales / POS: record sales with discount and tax, issue goods, returns, receipts |
+| `/finance` | Finance: profit and loss, expenses, best sellers (owner, manager, accountant) |
 | `/notifications` | Discounts and tax set on sales (owner and manager only) |
 | `/staff` | Employees: create accounts, change roles, reset passwords (owner only) |
 | `/account` | Change your own password and see what your role can do |
@@ -105,6 +106,32 @@ that person only. Notifications appear inside the site; no email or SMS is sent.
 A return recorded by mistake can be undone before the goods are received.
 Returns are for the whole sale; returning only some of the items is not built.
 
+## Finance
+
+The Finance page works out the money figures for today, this week, this month,
+this year or any dates you choose:
+
+    Sales at normal prices
+    - discounts given                   = net sales
+    - cost of the goods that were sold  = gross profit
+    - expenses                          = net profit
+
+* **Cost price.** Each product has a cost price: what the shop pays for one.
+  It is set on the Inventory page and copied onto every sale, so changing it
+  later does not change old profit figures. The starting goods have an example
+  cost price of 75 percent of the selling price.
+* **Expenses** are running costs: rent, salaries, electricity and so on. The
+  owner, manager or accountant records them on the Finance page. Buying goods
+  to sell is not recorded as an expense; their cost is counted when they are sold.
+* **Tax** collected is shown apart, because it is owed to the tax authority and
+  is not the shop's income.
+* A sale counts on the day it was recorded. Cancelled and returned sales are
+  left out; returned sales are listed as refunds.
+
+The page also shows money taken by payment method, expenses by category, a
+day-by-day (or month-by-month) table, the best-selling goods and the value of
+stock held. It can be printed. The calculations are in `FinanceReport.java`.
+
 ## Data
 
 Everything is saved in the `data` folder:
@@ -112,6 +139,7 @@ Everything is saved in the `data` folder:
 * `inventory.csv` - the goods. Delete it to go back to the starting list.
 * `sales.tsv` - every sale, with its goods, total and status.
 * `settings.properties` - the standard tax rate.
+* `expenses.tsv` - shop expenses.
 * `notifications.tsv` - messages for the manager and owner, and who has read them.
 * `users.csv` - staff accounts. Passwords are stored as salted hashes, never
   as plain text. Delete it to go back to the single `owner / admin123` account
@@ -131,6 +159,9 @@ src/com/autoshop/Settings.java        - shop settings (standard tax rate)
 src/com/autoshop/NotificationStore.java - messages for the manager and owner
 src/com/autoshop/Product.java         - one stock item
 src/com/autoshop/InventoryStore.java  - saves goods, starting list
+src/com/autoshop/FinanceReport.java   - the finance engine: profit, cost of goods, expenses
+src/com/autoshop/Expense.java         - one expense
+src/com/autoshop/ExpenseStore.java    - saves expenses
 ```
 
 ## Adding the other modules

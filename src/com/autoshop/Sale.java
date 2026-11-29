@@ -34,9 +34,10 @@ public class Sale {
 
     /**
      * One product on the sale. Name and price are copied so later edits do not change old sales.
-     * discount is the amount of money taken off each unit.
+     * discount is the amount of money taken off each unit. unitCost is what one unit cost
+     * the shop at the time of the sale (0 on sales recorded before cost prices were kept).
      */
-    public record Line(int productId, String name, int quantity, double unitPrice, double discount) {
+    public record Line(int productId, String name, int quantity, double unitPrice, double discount, double unitCost) {
         /** At the normal price, before discount. */
         public double total() { return quantity * unitPrice; }
         public double discountTotal() { return quantity * discount; }
@@ -134,13 +135,13 @@ public class Sale {
     void setNote(String note) { this.note = clean(note); }
 
     // One sale per line of the file, fields separated by tabs.
-    // Products are "id~quantity~price~discountEach~name" joined by "|".
-    // Older sales have "id~quantity~price~name", with no discount on the product.
+    // Products are "id~quantity~price~discountEach~unitCost~name" joined by "|".
+    // Older sales have "id~quantity~price~discountEach~name" or "id~quantity~price~name".
 
     String toTsv() {
         List<String> items = new ArrayList<>();
         for (Line l : lines) {
-            items.add(l.productId() + "~" + l.quantity() + "~" + l.unitPrice() + "~" + l.discount() + "~" + clean(l.name()).replace("~", "-").replace("|", "/"));
+            items.add(l.productId() + "~" + l.quantity() + "~" + l.unitPrice() + "~" + l.discount() + "~" + l.unitCost() + "~" + clean(l.name()).replace("~", "-").replace("|", "/"));
         }
         return String.join("\t",
             String.valueOf(id), soldAt.toString(), soldBy, clean(customer), clean(payment), status.name(),
@@ -154,11 +155,14 @@ public class Sale {
         if (p.length < 9) return null;
         List<Line> lines = new ArrayList<>();
         for (String item : p[8].split("\\|")) {
-            String[] f = item.split("~", 5);
-            if (f.length == 5) {
-                lines.add(new Line(Integer.parseInt(f[0]), f[4], Integer.parseInt(f[1]), Double.parseDouble(f[2]), Double.parseDouble(f[3])));
+            String[] f = item.split("~", 6);
+            if (f.length == 6) {
+                lines.add(new Line(Integer.parseInt(f[0]), f[5], Integer.parseInt(f[1]), Double.parseDouble(f[2]),
+                    Double.parseDouble(f[3]), Double.parseDouble(f[4])));
+            } else if (f.length == 5) {
+                lines.add(new Line(Integer.parseInt(f[0]), f[4], Integer.parseInt(f[1]), Double.parseDouble(f[2]), Double.parseDouble(f[3]), 0));
             } else if (f.length == 4) {
-                lines.add(new Line(Integer.parseInt(f[0]), f[3], Integer.parseInt(f[1]), Double.parseDouble(f[2]), 0));
+                lines.add(new Line(Integer.parseInt(f[0]), f[3], Integer.parseInt(f[1]), Double.parseDouble(f[2]), 0, 0));
             }
         }
         // Sales saved before discounts and tax existed have neither.

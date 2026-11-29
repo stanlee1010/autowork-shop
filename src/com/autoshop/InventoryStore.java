@@ -78,12 +78,21 @@ public class InventoryStore {
             "120Ah = 400000", "135Ah = 450000", "150Ah = 500000", "160Ah = 540000", "180Ah = 600000", "200Ah = 680000", "225Ah = 760000");
     }
 
-    /** Each entry is "name = price", the price being in Tanzanian shillings for one unit. */
+    /**
+     * Each entry is "name = price", the price being in Tanzanian shillings for one unit.
+     * The cost price is an example figure of 75 percent of the selling price, rounded to 500.
+     */
     private void seedGroup(String namePrefix, String category, int quantity, String... items) {
         for (String item : items) {
             int cut = item.lastIndexOf(" = ");
-            add(namePrefix + item.substring(0, cut), category, quantity, Double.parseDouble(item.substring(cut + 3)), 2);
+            double price = Double.parseDouble(item.substring(cut + 3));
+            add(namePrefix + item.substring(0, cut), category, quantity, price, exampleCost(price), 2);
         }
+    }
+
+    /** Example cost price: 75 percent of the selling price, rounded to the nearest 500 shillings. */
+    static double exampleCost(double price) {
+        return Math.round(price * 0.75 / 500) * 500.0;
     }
 
     /** Main group of a category: "Tyres - Passenger cars" gives "Tyres". */
@@ -100,8 +109,8 @@ public class InventoryStore {
         return products.stream().filter(p -> p.getId() == id).findFirst();
     }
 
-    public synchronized Product add(String name, String category, int qty, double price, int lowLevel) {
-        Product p = new Product(nextId++, name, category, qty, price, lowLevel);
+    public synchronized Product add(String name, String category, int qty, double price, double cost, int lowLevel) {
+        Product p = new Product(nextId++, name, category, qty, price, lowLevel, Math.max(0, cost));
         products.add(p);
         save();
         return p;
@@ -151,7 +160,7 @@ public class InventoryStore {
         return missing;
     }
 
-    public synchronized boolean update(int id, String name, String category, int qty, double price, int lowLevel) {
+    public synchronized boolean update(int id, String name, String category, int qty, double price, double cost, int lowLevel) {
         Optional<Product> op = find(id);
         if (op.isEmpty()) return false;
         Product p = op.get();
@@ -159,6 +168,7 @@ public class InventoryStore {
         p.setCategory(category);
         p.setQuantity(qty);
         p.setUnitPrice(price);
+        p.setCostPrice(cost);
         p.setLowStockLevel(lowLevel);
         save();
         return true;
@@ -196,6 +206,21 @@ public class InventoryStore {
         return products.stream().mapToDouble(Product::getStockValue).sum();
     }
 
+    /** What the goods in stock cost the shop. Shown as "Stock at cost price" on the Finance page. */
+    public synchronized double totalCost() {
+        return products.stream().mapToDouble(Product::getStockCost).sum();
+    }
+
+    /**
+     * Cost price of one product, empty if it no longer exists.
+     * Used by the finance engine: AutoShopServer passes it to FinanceReport as store::costOf,
+     * for old sales that were recorded before the cost was saved on each sale.
+     * Optional means "maybe a value": it avoids returning null for a deleted product.
+     */
+    public synchronized Optional<Double> costOf(int id) {
+        return find(id).map(Product::getCostPrice);
+    }
+
     public synchronized long lowStockCount() {
         return products.stream().filter(Product::isLowStock).count();
     }
@@ -220,7 +245,7 @@ public class InventoryStore {
         try {
             Files.createDirectories(file.getParent());
             List<String> lines = new ArrayList<>();
-            lines.add("# id,name,category,quantity,unitPrice,lowStockLevel");
+            lines.add("# id,name,category,quantity,unitPrice,lowStockLevel,costPrice");
             for (Product p : products) lines.add(p.toCsv());
             Files.write(file, lines);
         } catch (IOException e) {

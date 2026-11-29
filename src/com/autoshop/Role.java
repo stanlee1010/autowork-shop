@@ -15,11 +15,11 @@ public enum Role {
     MANAGER("Manager", EnumSet.of(
         Permission.VIEW_INVENTORY, Permission.ADJUST_STOCK, Permission.ADD_PRODUCT,
         Permission.EDIT_PRODUCT, Permission.DELETE_PRODUCT, Permission.VIEW_FINANCIALS,
-        Permission.SELL)),
+        Permission.RECORD_EXPENSES, Permission.SELL)),
 
-    /** Looks after the money: sees inventory, prices and stock value, and can correct prices. */
+    /** Looks after the money: sees the finance figures, records expenses, and can correct prices. */
     ACCOUNTANT("Accountant", EnumSet.of(
-        Permission.VIEW_INVENTORY, Permission.VIEW_FINANCIALS, Permission.EDIT_PRODUCT)),
+        Permission.VIEW_INVENTORY, Permission.VIEW_FINANCIALS, Permission.RECORD_EXPENSES, Permission.EDIT_PRODUCT)),
 
     /** Sells to customers and can see what is in stock. Does not change stock. */
     SHOPKEEPER("Shopkeeper", EnumSet.of(

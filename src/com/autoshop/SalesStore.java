@@ -99,7 +99,9 @@ public class SalesStore {
             if (off > p.getUnitPrice()) {
                 throw new IllegalArgumentException("Discount for " + p.getName() + " is more than its price");
             }
-            lines.add(new Sale.Line(p.getId(), p.getName(), qty, p.getUnitPrice(), off));
+            // The cost price is copied onto the sale now, so the finance engine (FinanceReport)
+            // uses what the goods cost at the time of the sale, even if the cost changes later.
+            lines.add(new Sale.Line(p.getId(), p.getName(), qty, p.getUnitPrice(), off, p.getCostPrice()));
         }
         String who = Sale.clean(customer);
         Sale sale = new Sale(nextId++, LocalDateTime.now().withNano(0), soldBy,
@@ -198,7 +200,7 @@ public class SalesStore {
         try {
             Files.createDirectories(file.getParent());
             List<String> lines = new ArrayList<>();
-            lines.add("# id\tsoldAt\tsoldBy\tcustomer\tpayment\tstatus\thandledBy\thandledAt\tproducts(id~qty~price~discountEach~name|...)\tdiscountPercent\ttaxPercent\treturnReason\tdiscountAmount");
+            lines.add("# id\tsoldAt\tsoldBy\tcustomer\tpayment\tstatus\thandledBy\thandledAt\tproducts(id~qty~price~discountEach~unitCost~name|...)\tdiscountPercent\ttaxPercent\treturnReason\tdiscountAmount");
             for (Sale s : sales) lines.add(s.toTsv());
             Files.write(file, lines);
         } catch (IOException e) {
